@@ -226,7 +226,85 @@ docker-compose down              # 停止
 
 ### 连接到 AI 客户端
 
-在支持 MCP 的 AI 客户端（如 Claude Code、Cursor、Windsurf）中配置：
+在支持 MCP 的 AI 客户端（如 Claude Code、Cursor、Windsurf）中配置。
+
+#### 多账号：每个用户用自己的蓝湖身份（推荐）
+
+HTTP 服务可以被多个用户共用，每个请求带上自己的 Cookie，彼此完全隔离：凭证互不串号、缓存目录按账号分开。Cookie 走**请求头**而不是 URL，不会出现在反向代理的 access log 里。
+
+前提：服务端启动时不配置 `LANHU_COOKIE`（或至少让每个客户端都带自己的头），否则未带头的请求会回落到服务端的共享账号。
+
+**Claude Code**（`~/.claude.json` 顶层 `mcpServers`，或 `claude mcp add` 加 `--header`）：
+
+```json
+{
+  "mcpServers": {
+    "lanhu": {
+      "type": "http",
+      "url": "http://192.168.1.10:8000/mcp",
+      "headers": {
+        "X-Lanhu-Cookie": "${LANHU_COOKIE}",
+        "X-Lanhu-Name": "${LANHU_USER_NAME}",
+        "X-Lanhu-Role": "${LANHU_USER_ROLE}"
+      }
+    }
+  }
+}
+```
+
+**Codex**（`~/.codex/config.toml`，`env_http_headers` 填的是**变量名**而非值）：
+
+```toml
+[mcp_servers.lanhu]
+url = "http://192.168.1.10:8000/mcp"
+env_http_headers = { "X-Lanhu-Cookie" = "LANHU_COOKIE", "X-Lanhu-Name" = "LANHU_USER_NAME" }
+```
+
+**Cursor**（项目或用户 `mcp.json`）：
+
+```json
+{
+  "mcpServers": {
+    "lanhu": {
+      "url": "http://192.168.1.10:8000/mcp",
+      "headers": {
+        "X-Lanhu-Cookie": "<your_lanhu_cookie>",
+        "X-Lanhu-Name": "YourName",
+        "X-Lanhu-Role": "Developer"
+      }
+    }
+  }
+}
+```
+
+**opencode**（`~/.config/opencode/opencode.json`，插值语法是 `{env:VAR}`）：
+
+```json
+{
+  "mcp": {
+    "lanhu": {
+      "type": "remote",
+      "url": "http://192.168.1.10:8000/mcp",
+      "headers": { "X-Lanhu-Cookie": "{env:LANHU_COOKIE}", "X-Lanhu-Name": "{env:LANHU_USER_NAME}" },
+      "oauth": false
+    }
+  }
+}
+```
+
+每个用户在自己机器上设置 `LANHU_COOKIE` 为**自己的**蓝湖 Cookie，客户端启动时读入并作为请求头发给服务端。容器/服务端本身不需要保存任何人的 Cookie。
+
+| 请求头 | 说明 |
+|---|---|
+| `X-Lanhu-Cookie` | 本次调用者的蓝湖 Cookie（必需，除非服务端配了共享账号） |
+| `X-Lanhu-Dds-Cookie` | 设计稿域名（`dds.lanhuapp.com`）的独立 Cookie；不填则复用 `X-Lanhu-Cookie` |
+| `X-Lanhu-Name` / `X-Lanhu-Role` | 留言板署名与 @提醒，仅限 ASCII；中文请继续用 URL `?name=张三&role=后端`。不填则回落 URL，再回落环境变量 |
+
+隔离范围：需求文档与设计稿的下载缓存、元数据缓存、设计快照都按 Cookie 哈希分目录（`data/ns-<hash>/…`），不同账号既读不到彼此的缓存，也不会因为删缓存互相影响。
+
+#### 单账号：全团队共用一个蓝湖账号
+
+服务端配置 `LANHU_COOKIE` 后，不带 `X-Lanhu-Cookie` 的请求会使用这个共享账号（便于兼容旧部署）；带了头的请求仍按自己的身份走。
 
 **Claude Code 配置示例：**
 ```json
@@ -318,10 +396,29 @@ Windows
 
 ## 🛠️ 可用工具列表
 
+### 只知道应用名时，跨项目查找设计稿
+
+调用 `lanhu_search_team_designs(keyword="示例应用", url="https://lanhuapp.com/dashboard/#/item?tid=TEAM_ID")`，
+也可用 `team_id="TEAM_ID"` 代替 `url`。无需提前知道项目 `pid`。
+关键词按 Unicode NFKC 规范化、忽略大小写进行子串匹配，同时搜索设计稿名称和所属分组路径（含上级分组）。
+同名设计稿全部保留，结果的 `matched_by` 和 `matched_sector_paths` 说明命中位置。
+
+先检查 `complete`：项目或分组读取失败时返回 `status="partial"` 和 `failed_projects`，
+此时 `total_matches` 仅代表已发现的结果，不能据此断言没有其他匹配。团队项目列表无法获取则返回 `status="error"`。
+从候选中选择正确的 `project_url`、`design_id`，调用 `lanhu_get_design_overview`，
+再通过局部检查和 `lanhu_export_design_assets` 下载所需切图。
+也可用 `project_url` 和 `design_name` 调用 `lanhu_get_design_slices` 获取切图元数据；同项目内设计稿重名时应优先用 ID 工作流。
+
+`limit` 默认 50（范围 1–200），`offset` 默认 0，后续页使用 `next_offset`。
+每次调用都会重新扫描当前团队可访问的设计项目，最多同时查询 4 个项目，随后排序并分页；
+这是按项目扫描，不是蓝湖原生团队搜索，也不是固定快照分页，期间设计稿变动可能导致跨页位置变化。
+搜索仅查询元数据，不下载图片、不发布留言、不记录协作者。现有项目级工具仍要求项目链接。
+
 | 工具名称 | 功能描述 | 使用场景 |
 |---------|---------|---------|
 | `lanhu_resolve_invite_link` | 解析邀请/分享链接为项目 URL | 用户提供分享链接时 |
-| `lanhu_get_designs` | 获取 UI 设计图列表 | 查看设计稿前必调用 |
+| `lanhu_search_team_designs` | 按设计稿名/分组名跨项目搜索 | 只有团队链接或应用名时 |
+| `lanhu_get_designs` | 获取 UI 设计图列表（支持分页/搜索/分组过滤） | 查看设计稿前必调用 |
 | `lanhu_get_design_overview` | 固定版本，返回设计图与节点索引 | 按稳定 ID 读取设计 |
 | `lanhu_inspect_design_region` | 局部裁图、编号、样式与资源 ID | 结合视觉定位元素并读取样式 |
 | `lanhu_export_design_assets` | 下载校验原始素材并提供资源包 | 安装到客户端工程 |
@@ -338,9 +435,11 @@ AI 客户端 (Cursor / Claude Code / Windsurf / ...)
         │  MCP (HTTP 或 stdio)
         ▼
 Lanhu MCP Server (FastMCP)
-  - lanhu_get_designs / lanhu_get_design_overview / lanhu_inspect_design_region
+  - lanhu_search_team_designs / lanhu_get_designs（分页、搜索、分组过滤）
+  - lanhu_get_design_overview / lanhu_inspect_design_region
   - lanhu_export_design_assets / lanhu_get_design_slices
   - lanhu_get_ai_analyze_design_result / lanhu_resolve_invite_link
+  - HTTP 按请求隔离蓝湖 Cookie（多租户）
   - lanhu_design 快照、预览图与素材包
         │  HTTP/JSON
         ▼

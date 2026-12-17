@@ -8,11 +8,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- Synced upstream `dsphper/lanhu-mcp` through v1.10.2 while keeping this fork design-to-code only (8 MCP tools, including `lanhu_search_team_designs`).
+- Non-design capabilities remain excluded: PRD/Axure analysis, team message board, collaborator tracking, and Feishu notifications.
 
-- Slimmed this fork to a design-to-code MCP: kept design listing, overview, region inspection, asset export, slice metadata, invite-link resolution, and the legacy HTML/CSS preview tool.
-- Removed requirement/PRD (Axure) analysis tools, the team message board, collaborator tracking, and Feishu notifications, plus the helpers, tests, and docs that only they used.
-- Dropped unused `beautifulsoup4` and `lxml` dependencies.
+## [1.10.2] - 2026-11-30
 
+### Fixed
+- Design matching prefers URL `image_id` over a conflicting name; duplicate names return `ambiguous` candidates instead of the first board.
+- `lanhu_get_design_slices` defaults to designer-exported assets (`kind=exported_asset`) so fill layers are not counted as Lanhu slices (#87). Pass `kind=all` for the previous mix.
+- Missing `json_url` / version data returns a clear error instead of `KeyError: 'json_url'` (#18).
+
+See [v1.10.2 release notes](RELEASE_NOTES_v1.10.2.md).
+
+## [1.10.1] - 2026-11-30
+
+### Fixed
+- Docker image installs `libatomic1` before Playwright's driver runs, so `playwright install --with-deps chromium` no longer exits 127 (#140).
+- Sketch/imported projects that 418 on `/api/project/images` fall back to the single-image API when the URL has `image_id`, unblocking `lanhu_get_designs` / `lanhu_get_design_slices` (#116).
+
+See [v1.10.1 release notes](RELEASE_NOTES_v1.10.1.md).
+
+## [1.10.0] - 2026-11-30
+
+### Added
+- `lanhu_search_team_designs`: search design and group names across a team's accessible projects from a team link or `tid` (#138, closes #137).
+- `lanhu_get_designs` pagination (`offset`/`limit`), name `search`, and `sector` filter so large projects are not truncated by client output budgets (#141).
+
+### Fixed
+- Strip wrapping quotes from `MCP_TRANSPORT` / `SERVER_HOST` / `SERVER_PORT` so Docker `--env-file` quoted values still start the server (#141).
+
+See [v1.10.0 release notes](RELEASE_NOTES_v1.10.0.md).
+
+## [1.9.1] - 2026-11-17
+
+### Fixed
+- Docker image build invokes Playwright as `python -m playwright`, and GitHub Release no longer waits on GHCR publish.
+
+See [v1.9.1 release notes](RELEASE_NOTES_v1.9.1.md).
+
+## [1.9.0] - 2026-11-17
+
+### Added
+- HTTP 多租户：每个请求可通过 `X-Lanhu-Cookie` 携带自己的蓝湖身份，凭证、下载缓存和设计上下文按账号隔离，多个用户可共用同一 HTTP 服务（#139, closes #100）。
+
+See [v1.9.0 release notes](RELEASE_NOTES_v1.9.0.md).
 
 ## [1.8.7] - 2026-10-13
 

@@ -128,7 +128,7 @@ def without_design(name, *args, **kwargs):
 builtins.__import__ = without_design
 namespace = runpy.run_path(%r, run_name='lanhu_single_file')
 assert namespace['_design_service'] is None
-assert namespace['__version__'] == '1.8.7'
+assert namespace['__version__'] == '1.10.2'
 print('single-file design-to-code server import ok')
 """ % str(Path(__file__).parents[1] / "lanhu_mcp_server.py"),
         encoding="utf-8",
@@ -156,7 +156,10 @@ import os
 import runpy
 os.environ['LANHU_FORCE_EMBEDDED_DESIGN'] = '1'
 namespace = runpy.run_path(%r, run_name='lanhu_standalone')
-assert namespace['_design_service'] is not None
+# Design services are created per caller credential, so there is no module-level
+# instance; creating one here proves the embedded package is importable and wired.
+assert namespace['DesignService'] is not None
+assert namespace['get_design_service']() is not None
 import lanhu_design
 assert '.zip/lanhu_design/' in lanhu_design.__file__.replace('\\\\', '/')
 print(namespace['__version__'])
@@ -168,7 +171,7 @@ print(namespace['__version__'])
         timeout=30, env={**os.environ, "LANHU_FORCE_EMBEDDED_DESIGN": "1"},
     )
     assert result.returncode == 0, result.stderr
-    assert result.stdout.strip().endswith("1.8.7")
+    assert result.stdout.strip().endswith("1.10.2")
 
 
 def test_embedded_design_payload_matches_modular_sources():
