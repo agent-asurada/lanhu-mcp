@@ -14,6 +14,14 @@
 
 A slimmed [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server (fork of [dsphper/lanhu-mcp](https://github.com/dsphper/lanhu-mcp)) for **design-to-code**: list Lanhu UI designs, read specs/layers/styles, fetch previews, and download slices/assets. Requirement/PRD analysis, the team message board, and Feishu notifications have been removed.
 
+**v1.10.2 prefers URL `image_id` over names, refuses silent duplicate-name picks, and counts designer-exported slices by default.** See [the release notes](RELEASE_NOTES_v1.10.2.md) and [the GitHub Release](https://github.com/dsphper/lanhu-mcp/releases/latest).
+
+**v1.10.1 fixes Docker Playwright (`libatomic1`) and HTTP 418 on imported-design slice APIs.** See [the release notes](RELEASE_NOTES_v1.10.1.md) and [the GitHub Release](https://github.com/dsphper/lanhu-mcp/releases/latest).
+
+**v1.10.0 adds team-wide design search and paginated/filtered `lanhu_get_designs`.** See [the release notes](RELEASE_NOTES_v1.10.0.md) and [the GitHub Release](https://github.com/dsphper/lanhu-mcp/releases/latest).
+
+**v1.9.1 isolates Lanhu cookies per HTTP request so one server can serve multiple accounts.** See [the release notes](RELEASE_NOTES_v1.9.1.md) and [the GitHub Release](https://github.com/dsphper/lanhu-mcp/releases/latest).
+
 **v1.8.7 adds `socksio` for local stdio SOCKS proxies, optional `LANHU_DISABLE_SYSTEM_PROXY`, and a Docker-free stdio guide.** See [the release notes](RELEASE_NOTES_v1.8.7.md) and [LOCAL-STDIO.md](LOCAL-STDIO.md).
 
 **MCP client integration:**
@@ -218,10 +226,34 @@ The installer verifies the manifest and hashes, then writes `install-receipt.jso
 
 ## 🛠️ Available Tools
 
+### Find an application's designs without knowing its project
+
+Call `lanhu_search_team_designs(keyword="Example App", url="https://lanhuapp.com/dashboard/#/item?tid=TEAM_ID")`,
+or supply `team_id="TEAM_ID"` instead of `url`. No project ID is needed.
+The tool uses NFKC-normalized, case-insensitive substring matching against design names
+and group paths (including ancestors). Duplicate names are retained; `matched_by` and
+`matched_sector_paths` identify why each design matched.
+
+Check `complete` first: project/group failures produce `status="partial"` and
+`failed_projects`. In that case, `total_matches` counts discovered matches only and
+does not establish that no other matches exist. Failed team discovery returns `status="error"`.
+Choose a result's `project_url` and `design_id`, call `lanhu_get_design_overview`,
+inspect the chosen nodes, then download slices with `lanhu_export_design_assets`.
+Alternatively, use `project_url` and `design_name` with `lanhu_get_design_slices` for
+slice metadata; prefer the ID-based workflow for duplicate names within a project.
+
+`limit` defaults to 50 (1–200); `offset` defaults to 0. Use `next_offset` for another page.
+Each call rescans accessible design projects with at most four projects in flight,
+then sorts and paginates matches. This is a project scan, not native team search or
+snapshot pagination; concurrent edits can move results between pages. The search
+only reads metadata: it does not download images, post messages or record collaborators.
+Existing project-level tools still require a project reference.
+
 | Tool Name | Description | Use Case |
 |-----------|-------------|----------|
 | `lanhu_resolve_invite_link` | Parse invite/share link into a project URL | When the user provides a share link |
-| `lanhu_get_designs` | Get UI design list | Must call before viewing designs |
+| `lanhu_search_team_designs` | Search designs across projects by name/group | When you only have a team link or app name |
+| `lanhu_get_designs` | Get UI design list (pagination/search/sector filter) | Must call before viewing designs |
 | `lanhu_get_design_overview` | Pin a version and return a visual snapshot with stable node IDs | Start visual implementation from a specific design |
 | `lanhu_inspect_design_region` | Inspect a region or nodes, clean/numbered crops, text runs and asset candidates | Connect visible elements to source specifications |
 | `lanhu_export_design_assets` | Download and verify original/SVG/raster variants; return a portable bundle | Install selected assets on the coding agent's machine |
@@ -386,7 +418,7 @@ This project (Lanhu MCP Server) is a **third-party open source project**, indepe
 
 **Data and Privacy:**
 - This project reads Lanhu APIs and asset CDNs and caches data on the configured MCP server. A remote deployment stores that cache on the server, not on each client.
-- Optional Feishu notifications send message content to the configured webhook. Export bundles and images are transferred to requesting MCP clients.
+- Export bundles and images are transferred to requesting MCP clients.
 - Keep the configured Lanhu Cookie, project cache and exported bundles private; the service uses one configured account rather than per-caller Lanhu authorization.
 - Please keep your credentials secure and do not share them with others
 
@@ -408,7 +440,7 @@ If you have any questions or suggestions, please feel free to communicate with u
 
 - **How to connect Cursor AI with Lanhu?** → Use Lanhu MCP Server
 - **Windsurf Lanhu integration?** → Configure this MCP server
-- **Claude Code read Axure prototypes?** → Install Lanhu MCP
+- **Claude Code read Lanhu designs?** → Install Lanhu MCP
 - **ByteDance Trae Lanhu connection?** → Use this MCP server
 - **Alibaba Tongyi Lingma Lanhu integration?** → Configure Lanhu MCP
 - **Tencent CodeBuddy support Lanhu?** → Connect via MCP protocol

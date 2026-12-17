@@ -4,18 +4,21 @@
 使用 FastMCP 实现，仅保留设计转代码所需工具
 """
 import os
+import threading
+import asyncio
 import sys
 import re
 import base64
 import json
 import hashlib
+import unicodedata
 from pathlib import Path
 from typing import Annotated, Optional, Union, List
 
 # BEGIN EMBEDDED LANHU_DESIGN (generated; run scripts/embed_lanhu_design.py)
-_EMBEDDED_LANHU_DESIGN_SHA256 = "9bdbf4bdcd84f655b1280d89c796f569d31a165f0a528a1db821c6ecba29b729"
-_EMBEDDED_LANHU_DESIGN_ZIP = """UEsDBBQAAAAIAAAAIVwjl8/iVQAAAFkAAAAYAAAAbGFuaHVfZGVzaWduL19faW5pdF9fLnB5JcwxCoAwDAXQvaf45AAFJ12cXBWc
-XEsxUQOSQqsFb6/g/OAR0SK5aDJhsBTdDVKVxVZBNEYsRa5PTq2SH2wpY4x23JiG2RORcyHUfwgBPajxnW/JvVBLAwQUAAAACAAA
+_EMBEDDED_LANHU_DESIGN_SHA256 = "30f5b4b18dd4c2e358e437e1de6c4ffc3ed4153504558f088935ba3ed35aceff"
+_EMBEDDED_LANHU_DESIGN_ZIP = """UEsDBBQAAAAIAAAAIVyS1ecEVQAAAFoAAAAYAAAAbGFuaHVfZGVzaWduL19faW5pdF9fLnB5JcwxCoAwDAXQvaf45ABF3Z1cFZxc
+Q7FRA5JCqwVvr+D84BHRIrloMomIUnQ3SNUotgqCRYRS5Prk1Cr5wZYyxmDHjWmYPRE5x1z/gRk9qPVt4ztyL1BLAwQUAAAACAAA
 ACFc10dGHIwRAABSOgAAFwAAAGxhbmh1X2Rlc2lnbi9pbnN0YWxsLnB5rRv9c9u29Xf9FSh7t1KpzNhZmmvdKndOoqzeGttnO7tt
 ro8HkZCFmiJVgrSjZvnf994DQAIUJUu96QdbBIH3hfcNKAiC01xVPMsYZw+ilDMpUvYLz+c140qJik3rPM0Ekzmr5oIlRSrzO8bv
 RF59o1hWJDxjj0V5r5Y8EdFgcA2TPry9YEqUAI4t+IqVdc6KnPG8AAg4lMxlLiLGTivFSqGKukwE+3h5OmIlpynVnOdMVmowk5lQ
@@ -454,7 +457,7 @@ jWGOGY5zOld2o5rumQdt8N3sj81MX5NW77vACAWS/aLqDOnwhK7B7Y0R/fjUVYF2prtzgy2Uy8LyiXEV
 djHfskp+4rKAYk1sWoxvXek96TgNbWUT87ez03hkR49dBqZDiD5qvidh+a4yNYF93X2DOHDMFy7qGe2czF9VEXxD79lAH3zq6MHc
 EMzbGjuPoA7Fv+4r1MJ/wwoqrrB3MgLskgdLd3lmFV4+OPLV8669er6+JPFwr/c9zG/YozKTPc/SzJx6NOMVdL83jNeMDccWv98Z
 4tLRknMRgLxH7yvtaKtOzCe2Gq3/v1bF8Qo/XP1oq90tB8xu3LnHKa297GgvHbRMtnCfnwzQoqmb7X7/B1BLAQIUAxQAAAAIAAAA
-IVwjl8/iVQAAAFkAAAAYAAAAAAAAAAAAAACkAQAAAABsYW5odV9kZXNpZ24vX19pbml0X18ucHlQSwECFAMUAAAACAAAACFc10dG
+IVyS1ecEVQAAAFoAAAAYAAAAAAAAAAAAAACkAQAAAABsYW5odV9kZXNpZ24vX19pbml0X18ucHlQSwECFAMUAAAACAAAACFc10dG
 HIwRAABSOgAAFwAAAAAAAAAAAAAApAGLAAAAbGFuaHVfZGVzaWduL2luc3RhbGwucHlQSwECFAMUAAAACAAAACFcPpzIoCoaAADX
 UgAAFQAAAAAAAAAAAAAApAFMEgAAbGFuaHVfZGVzaWduL21lZGlhLnB5UEsBAhQDFAAAAAgAAAAhXEvub3dwGQAAG2AAABkAAAAA
 AAAAAAAAAKQBqSwAAGxhbmh1X2Rlc2lnbi9ub3JtYWxpemUucHlQSwECFAMUAAAACAAAACFcSpqfh80iAABNgAAAFwAAAAAAAAAA
@@ -513,10 +516,10 @@ except ImportError:
     # 如果 python-dotenv 未安装，跳过加载（使用系统环境变量）
     pass
 
-from urllib.parse import urlparse
+from urllib.parse import urlparse, parse_qs, urlencode
 
 import httpx
-from fastmcp import FastMCP
+from fastmcp import FastMCP, Context
 from fastmcp.utilities.types import Image
 from mcp.types import TextContent
 from playwright.async_api import async_playwright
@@ -527,12 +530,227 @@ mcp = FastMCP("Lanhu Design-to-Code")
 # 全局配置
 DEFAULT_COOKIE = "your_lanhu_cookie_here"  # 请替换为你的蓝湖Cookie，从浏览器开发者工具中获取
 
-# 从环境变量读取Cookie，如果没有则使用默认值
+# 环境变量中的Cookie，单租户/stdio 模式用它；HTTP 模式下每个请求还可以
+# 通过 X-Lanhu-Cookie 请求头携带自己的 Cookie（见 resolve_credentials）。
 COOKIE = os.getenv("LANHU_COOKIE", DEFAULT_COOKIE)
 
 BASE_URL = "https://lanhuapp.com"
 DDS_BASE_URL = "https://dds.lanhuapp.com"
 DDS_COOKIE = os.getenv("DDS_COOKIE", COOKIE)
+
+# HTTP 模式下客户端携带 Cookie 的请求头名。Cookie 走请求头而不是 URL 查询参数，
+# 这样不会出现在反向代理的 access log、浏览器历史和 Referer 里。
+LANHU_COOKIE_HEADER = "x-lanhu-cookie"
+LANHU_DDS_COOKIE_HEADER = "x-lanhu-dds-cookie"
+LANHU_ROLE_HEADER = "x-lanhu-role"
+LANHU_NAME_HEADER = "x-lanhu-name"
+
+
+def _normalize_cookie(value) -> str:
+    """去掉客户端可能带上的引号和首尾空白。
+
+    环境变量文件里的值常常写成 LANHU_COOKIE="a=1; b=2"，如果用户直接把带引号的
+    字符串塞进请求头，Cookie 头就是非法的，蓝湖会返回 401，且很难看出来。
+    """
+    if not value:
+        return ""
+    text = str(value).strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in ("'", '"'):
+        text = text[1:-1].strip()
+    return text
+
+
+def _request_headers() -> dict:
+    """取当前 HTTP 请求的头部；stdio 或后台任务下返回空 dict。"""
+    try:
+        from fastmcp.server.dependencies import get_http_headers
+
+        # FastMCP 默认会剥掉 authorization 等转发敏感头；显式 include 自定义凭证头，
+        # 避免后续默认排除名单扩大时把 X-Lanhu-* 滤掉。
+        return get_http_headers(include={
+            "cookie", LANHU_COOKIE_HEADER, LANHU_DDS_COOKIE_HEADER,
+            LANHU_ROLE_HEADER, LANHU_NAME_HEADER,
+        }) or {}
+    except Exception:
+        return {}
+
+
+def _header_value(headers: dict, name: str) -> str:
+    value = headers.get(name)
+    if value is None:
+        # 不同客户端/服务端对头部大小写的处理不一致，统一做一次兜底查找。
+        lowered = name.lower()
+        for key, candidate in headers.items():
+            if str(key).lower() == lowered:
+                return str(candidate)
+        return ""
+    return str(value)
+
+
+class Credentials:
+    """一次调用使用的蓝湖凭证。
+
+    每个请求独立解析，不写入任何模块级变量，避免并发调用之间串 Cookie。
+    """
+
+    __slots__ = ("cookie", "dds_cookie", "namespace")
+
+    def __init__(self, cookie: str, dds_cookie: str = ""):
+        self.cookie = cookie or ""
+        # 蓝湖的设计稿走另一个域名，允许单独配置 DDS Cookie；没配就复用同一个。
+        self.dds_cookie = dds_cookie or self.cookie
+        # 缓存命名空间：只由凭证派生，同一账号复用磁盘缓存，不同账号绝不共享目录。
+        digest = hashlib.sha256(f"{self.cookie}\n{self.dds_cookie}".encode("utf-8")).hexdigest()
+        self.namespace = f"ns-{digest[:24]}"
+
+    @property
+    def is_placeholder(self) -> bool:
+        return not self.cookie or self.cookie == DEFAULT_COOKIE
+
+    def masked(self) -> str:
+        """日志用：只暴露前缀，避免把完整 Cookie 写进日志文件。"""
+        if len(self.cookie) <= 12:
+            return "***" if self.cookie else ""
+        return f"{self.cookie[:6]}...{self.cookie[-4:]}"
+
+
+def resolve_credentials() -> Credentials:
+    """解析本次调用的蓝湖凭证。
+
+    优先级：
+      1. 本次 HTTP 请求头 X-Lanhu-Cookie / X-Lanhu-DDS-Cookie（多租户）
+      2. 进程环境变量 LANHU_COOKIE / DDS_COOKIE（单租户，stdio 模式常用）
+      3. 默认占位符（此时调用蓝湖必然失败，由调用方给出明确提示）
+
+    结果只存在于本次调用的局部变量里，并发请求之间互不影响。
+    """
+    request = None
+    try:
+        from fastmcp.server.dependencies import get_http_request
+
+        request = get_http_request()
+    except Exception:
+        request = None
+
+    # 同一次工具调用内部可能多次取凭证（例如先解析 URL 再下载资源），
+    # 挂在本次请求对象上复用，避免重复读取请求头。
+    if request is not None:
+        cached = getattr(request, "_lanhu_credentials", None)
+        if cached is not None:
+            return cached
+
+    headers = _request_headers()
+    cookie = _normalize_cookie(_header_value(headers, LANHU_COOKIE_HEADER))
+    dds_cookie = _normalize_cookie(_header_value(headers, LANHU_DDS_COOKIE_HEADER))
+    if cookie:
+        # 请求方带了自己的身份，就必须整体按这个身份走。DDS 域名也不能回落到
+        # 服务端环境变量里的共享账号，否则别人的设计稿会用服务端账号的权限去拉，
+        # 等于多租户场景下的越权。没单独给 DDS Cookie 就复用同一个。
+        credentials = Credentials(cookie, dds_cookie or cookie)
+    else:
+        credentials = Credentials(
+            _normalize_cookie(COOKIE),
+            dds_cookie or _normalize_cookie(DDS_COOKIE),
+        )
+
+    if request is not None:
+        try:
+            request._lanhu_credentials = credentials
+        except Exception:
+            pass
+    return credentials
+
+
+def _scoped_data_dir(credentials: Credentials) -> Path:
+    """按凭证隔离的数据目录。
+
+    需求文档缓存按 docId 建目录，如果所有账号共用 DATA_DIR，A 用自己的账号拉到的
+    私有文档会被 B 通过同一个 docId 直接命中，等于绕过蓝湖权限。所以缓存路径必须
+    掺入凭证命名空间。
+    """
+    return DATA_DIR / credentials.namespace
+
+_metadata_cache = {}  # {cache_key: {'data': {...}, 'version_id': str}}
+def _get_metadata_cache_key(project_id: str, doc_id: str = None, credentials: Credentials = None) -> str:
+    """生成元数据缓存键（不含版本号，用于查找）
+
+    键里带上凭证命名空间：元数据包含项目名、文档名、版本号等只有登录后才能看到
+    的信息，跨账号共享就等于泄露对方的项目清单。
+    """
+    base = f"{project_id}_{doc_id}" if doc_id else project_id
+    if credentials is not None:
+        return f"{credentials.namespace}:{base}"
+    return base
+
+def _get_cached_metadata(cache_key: str, version_id: str = None) -> Optional[dict]:
+    """
+    获取缓存的元数据
+
+    Args:
+        cache_key: 缓存键
+        version_id: 文档版本ID，如果提供则检查版本是否匹配
+
+    Returns:
+        缓存的元数据，如果未命中或版本不匹配则返回None
+    """
+    if cache_key in _metadata_cache:
+        cache_entry = _metadata_cache[cache_key]
+
+        # 如果提供了version_id，检查版本是否匹配
+        if version_id:
+            if cache_entry.get('version_id') == version_id:
+                return cache_entry['data']
+            else:
+                # 版本不匹配，删除旧缓存
+                del _metadata_cache[cache_key]
+                return None
+
+        # 没有version_id，直接返回缓存（用于项目级别缓存）
+        return cache_entry['data']
+
+    return None
+
+def _set_cached_metadata(cache_key: str, metadata: dict, version_id: str = None):
+    """
+    设置缓存（基于版本号的永久缓存）
+
+    Args:
+        cache_key: 缓存键
+        metadata: 元数据
+        version_id: 文档版本ID，存储后只要版本不变就永久有效
+    """
+    _metadata_cache[cache_key] = {
+        'data': metadata.copy(),
+        'version_id': version_id  # 版本号作为缓存有效性标识
+    }
+
+def get_user_info(ctx: Context) -> tuple:
+    """
+    获取本次调用者的姓名与角色，用于留言板署名和 @提醒。
+
+    顺序：X-Lanhu-Name / X-Lanhu-Role 请求头 > URL query(role/name) >
+    LANHU_USER_NAME / LANHU_USER_ROLE 环境变量。
+    请求头必须是 ASCII。中文姓名/角色请继续放在 URL query
+    （/mcp?name=张三&role=后端），HTTP 头不能直接承载非 ASCII。
+    """
+    headers = _request_headers()
+    name = _header_value(headers, LANHU_NAME_HEADER)
+    role = _header_value(headers, LANHU_ROLE_HEADER)
+    if name or role:
+        return name or os.getenv('LANHU_USER_NAME', '匿名'), role or os.getenv('LANHU_USER_ROLE', '未知')
+    try:
+        # 使用 FastMCP 提供的 get_http_request 获取当前请求
+        from fastmcp.server.dependencies import get_http_request
+        req = get_http_request()
+
+        # 从 query 参数获取
+        name = req.query_params.get('name', '匿名')
+        role = req.query_params.get('role', '未知')
+        return name, role
+    except Exception:
+        pass
+    return os.getenv('LANHU_USER_NAME', '匿名'), os.getenv('LANHU_USER_ROLE', '未知')
+
 
 # 数据存储目录。相对路径固定相对于 .env（或源码目录），不随 MCP 客户端的
 # 工作目录变化；否则同一服务从不同项目启动时会写入不同缓存，表现为缓存永不命中。
@@ -655,13 +873,13 @@ def _merge_padding(styles: dict) -> None:
     pr = styles.get('paddingRight')
     pb = styles.get('paddingBottom')
     pl = styles.get('paddingLeft')
-    
+
     if pt is not None and pr is not None and pb is not None and pl is not None:
         pt_val = pt or 0
         pr_val = pr or 0
         pb_val = pb or 0
         pl_val = pl or 0
-        
+
         if pt_val == pb_val and pl_val == pr_val:
             if pt_val == pl_val:
                 styles['padding'] = f'{pt_val}px'
@@ -669,7 +887,7 @@ def _merge_padding(styles: dict) -> None:
                 styles['padding'] = f'{pt_val}px {pr_val}px'
         else:
             styles['padding'] = f'{pt_val}px {pr_val}px {pb_val}px {pl_val}px'
-        
+
         for k in ['paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft']:
             styles.pop(k, None)
 
@@ -680,13 +898,13 @@ def _merge_margin(styles: dict) -> None:
     mr = styles.get('marginRight')
     mb = styles.get('marginBottom')
     ml = styles.get('marginLeft')
-    
+
     if mt is not None or mr is not None or mb is not None or ml is not None:
         mt_val = mt or 0
         mr_val = mr or 0
         mb_val = mb or 0
         ml_val = ml or 0
-        
+
         if mt_val == 0 and mr_val == 0 and mb_val == 0 and ml_val == 0:
             pass  # 全是0，不输出
         elif mt_val == mb_val and ml_val == mr_val:
@@ -696,7 +914,7 @@ def _merge_margin(styles: dict) -> None:
                 styles['margin'] = f'{mt_val}px {mr_val}px'
         else:
             styles['margin'] = f'{mt_val}px {mr_val}px {mb_val}px {ml_val}px'
-        
+
         for k in ['marginTop', 'marginRight', 'marginBottom', 'marginLeft']:
             styles.pop(k, None)
 
@@ -717,20 +935,20 @@ def _get_flex_classes(node: dict) -> list:
     classes = []
     if not _should_use_flex(node):
         return classes
-    
+
     node_style = node.get('style', {})
     node_props = node.get('props', {})
     node_props_style = node_props.get('style', {})
     style = {**node_style, **node_props_style}
     class_name = node_props.get('className', '')
-    
+
     # Flex方向
     flex_direction = style.get('flexDirection')
     if flex_direction == 'column' or 'flex-col' in class_name:
         classes.append('flex-col')
     elif flex_direction == 'row' or 'flex-row' in class_name:
         classes.append('flex-row')
-    
+
     # 主轴对齐
     justify = node.get('alignJustify', {}).get('justifyContent') or style.get('justifyContent')
     if justify == 'space-between':
@@ -745,7 +963,7 @@ def _get_flex_classes(node: dict) -> list:
         classes.append('justify-around')
     elif justify == 'space-evenly':
         classes.append('justify-evenly')
-    
+
     # 交叉轴对齐
     align = node.get('alignJustify', {}).get('alignItems') or style.get('alignItems')
     if align == 'flex-start':
@@ -754,7 +972,7 @@ def _get_flex_classes(node: dict) -> list:
         classes.append('align-center')
     elif align == 'flex-end':
         classes.append('align-end')
-    
+
     return classes
 
 
@@ -763,43 +981,43 @@ def _clean_styles(node: dict, flex_classes: list) -> dict:
     node_props = node.get('props', {})
     props_style = node_props.get('style', {})
     styles = {}
-    
+
     # 定义被flex类完全覆盖的标准值
     standard_justify = {'flex-start', 'center', 'flex-end', 'space-between', 'space-around', 'space-evenly'}
     standard_align = {'flex-start', 'center', 'flex-end'}
-    
+
     for key, value in props_style.items():
         # 跳过display和flexDirection（由flex-col/flex-row类完全覆盖）
         if key in ('display', 'flexDirection'):
             if flex_classes:
                 continue
-        
+
         # justifyContent: 只跳过标准值
         if key == 'justifyContent' and flex_classes:
             if value in standard_justify:
                 continue
-        
+
         # alignItems: 只跳过标准值
         if key == 'alignItems' and flex_classes:
             if value in standard_align:
                 continue
-        
+
         # 跳过static定位
         if key == 'position' and value == 'static':
             continue
-        
+
         # 跳过visible溢出
         if key == 'overflow' and value == 'visible':
             continue
-        
+
         styles[key] = value
-    
+
     # 合并padding和margin
     if any(k in styles for k in ['paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft']):
         _merge_padding(styles)
     if any(k in styles for k in ['marginTop', 'marginRight', 'marginBottom', 'marginLeft']):
         _merge_margin(styles)
-    
+
     return styles
 
 
@@ -925,18 +1143,18 @@ def _generate_html(
 def convert_lanhu_to_html(json_data: dict) -> str:
     """
     将蓝湖设计图JSON转换为HTML+CSS
-    
+
     Args:
         json_data: 蓝湖设计图Schema JSON
-        
+
     Returns:
         完整的HTML字符串（含嵌入式CSS）
     """
     css_rules = {}
-    
+
     # 生成CSS
     _generate_css(json_data, css_rules)
-    
+
     # 组装CSS字符串
     css_parts = []
     for class_name, props in css_rules.items():
@@ -944,13 +1162,13 @@ def convert_lanhu_to_html(json_data: dict) -> str:
             css_parts.append(f'.{class_name} {{\n{props}\n}}')
         else:
             css_parts.append(f'.{class_name} {{\n}}')
-    
+
     css_string = '\n\n'.join(css_parts)
     css_string += COMMON_CSS_FOR_DESIGN
-    
+
     # 生成HTML
     body_html = _generate_html(json_data, 4)
-    
+
     html = f'''<!DOCTYPE html>
 <html lang="en">
   <head>
@@ -965,7 +1183,7 @@ def convert_lanhu_to_html(json_data: dict) -> str:
 {body_html}
   </body>
 </html>'''
-    
+
     return html
 
 
@@ -2083,15 +2301,28 @@ def _localize_image_urls(html_code: str, design_name: str) -> tuple[str, dict]:
 
 
 
+class _ImageNotExistError(Exception):
+    """API code 10009: image/doc no longer exists."""
+
+    def __init__(self, doc_id: str):
+        self.doc_id = doc_id
+        super().__init__(f"Image not exist (code=10009), doc_id={doc_id}")
+
+
 class LanhuExtractor:
     """蓝湖设计稿提取器"""
 
-    def __init__(self):
+    def __init__(self, credentials: Credentials = None):
+        # HTTP 多租户模式下每个请求的 Cookie 不同，因此凭证只能按实例传入，
+        # 绝不能在模块级缓存，否则并发调用会互相串号、读到别人的项目权限。
+        self.credentials = credentials if credentials is not None else resolve_credentials()
+        self.cookie = self.credentials.cookie
+        self.dds_cookie = self.credentials.dds_cookie
         headers = {
             "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
             "Referer": "https://lanhuapp.com/web/",
             "Accept": "application/json, text/plain, */*",
-            "Cookie": COOKIE,
+            "Cookie": self.cookie,
             "sec-ch-ua": '"Chromium";v="142", "Google Chrome";v="142", "Not_A Brand";v="99"',
             "sec-ch-ua-mobile": "?0",
             "sec-ch-ua-platform": '"macOS"',
@@ -2160,6 +2391,25 @@ class LanhuExtractor:
             'version_id': version_id,
             'page_id': page_id
         }
+
+    async def _fetch_image_info(self, project_id: str, doc_id: str) -> dict:
+        """调用 /api/project/image 获取文档信息（无兜底）。
+
+        Raises:
+            _ImageNotExistError: API 返回 10009 (Image not exist)
+            Exception: 其他 API/网络错误
+        """
+        api_url = f"{BASE_URL}/api/project/image"
+        response = await self.client.get(api_url, params={'pid': project_id, 'image_id': doc_id})
+        response.raise_for_status()
+
+        data = response.json()
+        code = data.get('code')
+        if code == 0 or code == '0' or code == '00000':
+            return data.get('data') or data.get('result', {})
+        if str(code) == '10009':
+            raise _ImageNotExistError(doc_id)
+        raise Exception(f"API Error: {data.get('msg')} (code={code})")
 
     @staticmethod
     def _build_scale_urls(image_url: str, logical_w: float, logical_h: float, slice_scale: int) -> dict:
@@ -2261,7 +2511,7 @@ class LanhuExtractor:
 
 
     async def get_design_slices_info(self, image_id: str, team_id: str = None, project_id: str = None,
-                                     include_metadata: bool = True) -> dict:
+                                     include_metadata: bool = True, kind: str = "exported_asset") -> dict:
         """
         获取设计图的所有切图信息（仅返回元数据和下载地址，不下载文件）
 
@@ -2290,8 +2540,7 @@ class LanhuExtractor:
             raise Exception(f"Failed to get design: {data['msg']}")
 
         result = data['result']
-        latest_version = result['versions'][0]
-        json_url = latest_version['json_url']
+        latest_version, json_url = _latest_version_json(result)
 
         # 2. 下载并解析Sketch JSON
         json_response = await self.client.get(json_url)
@@ -2611,6 +2860,7 @@ class LanhuExtractor:
                     'id': lid,
                     'name': disp_name,
                     'type': layer.get('type') or 'ps-slice',
+                    'asset_kind': 'exported_asset',
                     'download_url': download_url,
                     'size': size_str,
                     'format': 'png' if imgs.get('png_xxxhd') else 'svg',
@@ -2650,17 +2900,22 @@ class LanhuExtractor:
                 slices.append(slice_info)
                 existing_ids.add(lid)
 
+        kind = kind if kind in SLICE_KINDS else "exported_asset"
+        candidate_count = len(slices)
+        filtered = _filter_slices_by_kind(slices, kind)
         return {
             'design_id': image_id,
             'design_name': result['name'],
-            'version': latest_version['version_info'],
+            'version': latest_version.get('version_info'),
             'slice_scale': slice_scale,
             'canvas_size': {
                 'width': result.get('width'),
                 'height': result.get('height')
             },
-            'total_slices': len(slices),
-            'slices': slices
+            'kind': kind,
+            'total_slices': len(filtered),
+            'total_candidates': candidate_count,
+            'slices': filtered
         }
 
     async def _get_version_id_by_image_id(self, project_id: str, team_id: str = None, image_id: str = None) -> str:
@@ -2693,7 +2948,7 @@ class LanhuExtractor:
             "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
             "Accept": "application/json, text/plain, */*",
             "Referer": "https://dds.lanhuapp.com/",
-            "Cookie": DDS_COOKIE,
+            "Cookie": self.dds_cookie,
             "Authorization": "Basic dW5kZWZpbmVkOg==",
         }
         async with httpx.AsyncClient(timeout=HTTP_TIMEOUT, headers=dds_headers, follow_redirects=True) as dds_client:
@@ -2733,8 +2988,7 @@ class LanhuExtractor:
         if data['code'] != '00000':
             raise Exception(f"Failed to get design: {data['msg']}")
         result = data['result']
-        latest_version = result['versions'][0]
-        json_url = latest_version['json_url']
+        _, json_url = _latest_version_json(result)
         json_response = await self.client.get(json_url)
         return json_response.json()
 
@@ -2749,18 +3003,20 @@ async def lanhu_resolve_invite_link(
 ) -> dict:
     """
     Resolve Lanhu invite/share link to actual project URL
-    
+
     USE THIS WHEN: User provides invite link (lanhuapp.com/link/#/invite?sid=xxx)
-    
+
     Purpose: Convert invite link to usable project URL with tid/pid/docId parameters
-    
+
     Returns:
         Resolved URL and parsed parameters
     """
     try:
+        # Playwright 需要把 Cookie 拆成结构化格式；同样按本次调用者解析，不共享。
+        credentials = resolve_credentials()
         # 解析Cookie字符串为playwright格式
         cookies = []
-        for cookie_str in COOKIE.split('; '):
+        for cookie_str in credentials.cookie.split('; '):
             if '=' in cookie_str:
                 name, value = cookie_str.split('=', 1)
                 cookies.append({
@@ -2769,34 +3025,34 @@ async def lanhu_resolve_invite_link(
                     'domain': '.lanhuapp.com',
                     'path': '/'
                 })
-        
+
         # 使用playwright来处理前端重定向
         async with async_playwright() as p:
             browser = await p.chromium.launch(headless=True)
             context = await browser.new_context()
-            
+
             # 添加cookies
             if cookies:
                 await context.add_cookies(cookies)
-            
+
             page = await context.new_page()
-            
+
             # 访问邀请链接，等待重定向完成
             await page.goto(invite_url, wait_until='networkidle', timeout=30000)
-            
+
             # 等待一下确保重定向完成
             await page.wait_for_timeout(2000)
-            
+
             # 获取最终URL
             final_url = page.url
-            
+
             await browser.close()
-            
+
             # 解析最终URL
             extractor = LanhuExtractor()
             try:
                 params = extractor.parse_url(final_url)
-                
+
                 return {
                     "status": "success",
                     "invite_url": invite_url,
@@ -2814,7 +3070,7 @@ async def lanhu_resolve_invite_link(
                 }
             finally:
                 await extractor.close()
-                
+
     except Exception as e:
         return {
             "status": "error",
@@ -2882,7 +3138,263 @@ def _normalize_design_sectors(sectors: List[dict]) -> tuple[List[dict], dict[str
     return normalized_sectors, image_sector_map
 
 
-async def _get_designs_internal(extractor: LanhuExtractor, url: str) -> dict:
+# 分页上限与兜底名称列表上限，防止大项目时工具结果被 MCP 客户端输出预算截断
+DESIGNS_PAGE_LIMIT_MAX = 100
+ANALYZE_AVAILABLE_NAMES_LIMIT = 80
+
+
+def _filter_designs(designs: List[dict], sector: Optional[str] = None, search: Optional[str] = None) -> List[dict]:
+    """按分组名/画板名做本地过滤（不区分大小写子串匹配），保留全量 index。"""
+    sector_key = sector.lower() if sector else None
+    search_key = search.lower() if search else None
+
+    def match(design: dict) -> bool:
+        if sector_key:
+            names = design.get('sectors') or []
+            if not any(sector_key in (name or '').lower() for name in names):
+                return False
+        if search_key and search_key not in (design.get('name') or '').lower():
+            return False
+        return True
+
+    return [design for design in designs if match(design)]
+
+
+def _paginate_designs(designs: List[dict], offset: int = 0, limit: Optional[int] = None) -> tuple[List[dict], dict]:
+    """对已过滤列表切片。limit 为 None 时不分页（全量），offset 始终生效。"""
+    matched = len(designs)
+    offset = max(0, offset)
+    if limit is not None:
+        limit = max(1, min(DESIGNS_PAGE_LIMIT_MAX, limit))
+        page = designs[offset:offset + limit]
+        next_offset = offset + limit if offset + limit < matched else None
+        truncated = next_offset is not None
+    else:
+        page = designs[offset:]
+        next_offset = None
+        truncated = False
+    meta = {
+        'matched': matched,
+        'offset': offset,
+        'limit': limit,
+        'returned': len(page),
+        'next_offset': next_offset,
+        'truncated': truncated,
+    }
+    return page, meta
+
+
+def _format_available_designs(designs: List[dict]) -> List[str]:
+    """构造 analyze 未匹配时的可用画板名列表，超出上限时截断并引导翻页。"""
+    lines = []
+    for design in designs[:ANALYZE_AVAILABLE_NAMES_LIMIT]:
+        if design.get('sectors'):
+            lines.append(f"  • {design['name']} [{', '.join(design['sectors'])}]")
+        else:
+            lines.append(f"  • {design['name']}")
+    if len(designs) > ANALYZE_AVAILABLE_NAMES_LIMIT:
+        lines.append(f"  ... and {len(designs) - ANALYZE_AVAILABLE_NAMES_LIMIT} more. "
+                     f"Use lanhu_get_designs with search/limit+offset to browse the full list.")
+    return lines
+
+
+SLICE_KINDS = frozenset({"exported_asset", "render_fallback", "image_fill", "all"})
+
+
+def _candidate_ref(design: dict) -> dict:
+    return {
+        "id": design.get("id"),
+        "name": design.get("name") or "",
+        "index": design.get("index"),
+    }
+
+
+def _normalize_design_quotes(value: str) -> str:
+    return (
+        (value or "")
+        .replace("\u201c", '"')
+        .replace("\u201d", '"')
+        .replace("\u2018", "'")
+        .replace("\u2019", "'")
+    )
+
+
+def _name_refers_to_design(name: str, design: dict) -> bool:
+    name = (name or "").strip()
+    if not name:
+        return False
+    if name == design.get("id"):
+        return True
+    if name.isdigit() and int(name) == design.get("index"):
+        return True
+    design_name = design.get("name") or ""
+    return name == design_name or _normalize_design_quotes(name) == _normalize_design_quotes(design_name)
+
+
+def _match_designs_by_name(designs: List[dict], name: str) -> List[dict]:
+    """Return every exact / quoted / index hit. Do not stop at the first duplicate name."""
+    name = (name or "").strip()
+    if not name:
+        return []
+    if name.isdigit():
+        idx = int(name)
+        return [design for design in designs if design.get("index") == idx]
+    exact = [design for design in designs if (design.get("name") or "") == name]
+    if exact:
+        return exact
+    normalized = _normalize_design_quotes(name)
+    return [
+        design for design in designs
+        if _normalize_design_quotes(design.get("name") or "") == normalized
+    ]
+
+
+def _match_designs_substring(designs: List[dict], name: str) -> List[dict]:
+    needle = (name or "").strip()
+    if not needle:
+        return []
+    return [design for design in designs if needle in (design.get("name") or "")]
+
+
+def _resolve_target_designs(
+    designs: List[dict],
+    *,
+    names: Optional[Union[str, List[str]]] = None,
+    image_id: Optional[str] = None,
+    allow_all: bool = False,
+    allow_substring: bool = False,
+) -> dict:
+    """Resolve boards by stable image_id first, then names. Never silently pick the first duplicate."""
+    if allow_all and isinstance(names, str) and names.strip().lower() == "all":
+        return {"status": "ok", "designs": list(designs)}
+
+    image_id = (image_id or "").strip() or None
+    if isinstance(names, str):
+        name_list = [names]
+    elif names:
+        name_list = list(names)
+    else:
+        name_list = []
+    name_list = [str(item).strip() for item in name_list if str(item).strip()]
+
+    id_match = None
+    if image_id:
+        for design in designs:
+            if design.get("id") == image_id:
+                id_match = design
+                break
+        if id_match is None:
+            return {
+                "status": "not_found",
+                "message": f"Design id '{image_id}' was not in the project list",
+            }
+        warning = None
+        ignored = [name for name in name_list if not _name_refers_to_design(name, id_match)]
+        if ignored:
+            warning = (
+                f"Using image_id {id_match['id']} ({id_match.get('name') or ''}); "
+                f"ignored name {ignored!r}"
+            )
+        result = {"status": "ok", "designs": [id_match]}
+        if warning:
+            result["warning"] = warning
+        return result
+
+    if not name_list:
+        return {"status": "not_found", "message": "Provide a design name or an image_id URL"}
+
+    selected: List[dict] = []
+    seen = set()
+    for name in name_list:
+        matches = _match_designs_by_name(designs, name)
+        if allow_substring and not matches:
+            matches = _match_designs_substring(designs, name)
+        if not matches:
+            return {"status": "not_found", "message": f"Design '{name}' does not exist"}
+        if len(matches) > 1:
+            return {
+                "status": "ambiguous",
+                "message": (
+                    f"Name '{name}' matches {len(matches)} designs; "
+                    "pass image_id or a unique index"
+                ),
+                "candidates": [_candidate_ref(design) for design in matches],
+            }
+        design = matches[0]
+        if design["id"] not in seen:
+            selected.append(design)
+            seen.add(design["id"])
+    return {"status": "ok", "designs": selected}
+
+
+def _latest_version_json(result: dict) -> tuple:
+    """Return (latest_version, json_url) or raise a clear error instead of KeyError."""
+    versions = result.get("versions") if isinstance(result, dict) else None
+    if not isinstance(versions, list) or not versions or not isinstance(versions[0], dict):
+        raise ValueError(
+            "Design version data is missing. Common for MasterGO/plugin uploads "
+            "without a published schema; there is no json_url to list slices from."
+        )
+    latest = versions[0]
+    json_url = latest.get("json_url")
+    if not isinstance(json_url, str) or not json_url.strip():
+        raise ValueError(
+            "Design JSON url is missing (json_url empty). This board has no slice schema. "
+            "Try lanhu_get_design_overview; if schema is absent, Lanhu did not publish it."
+        )
+    return latest, json_url.strip()
+
+
+def _filter_slices_by_kind(slices: List[dict], kind: str) -> List[dict]:
+    if kind == "all":
+        return list(slices)
+    return [item for item in slices if item.get("asset_kind") == kind]
+
+
+def _format_resolve_failure(resolved: dict, designs: List[dict]) -> str:
+    extra = ""
+    candidates = resolved.get("candidates") or []
+    if candidates:
+        extra = "\nCandidates:\n" + "\n".join(
+            f"  • [{item.get('index')}] {item.get('name')} id={item.get('id')}"
+            for item in candidates
+        )
+    return (
+        f"⚠️ {resolved['message']}{extra}\n\nAvailable designs:\n"
+        + "\n".join(_format_available_designs(designs))
+    )
+
+
+async def _designs_from_single_image(extractor: LanhuExtractor, params: dict) -> dict:
+    """Sketch/导入稿等项目的列表接口 /api/project/images 会 418，单图 /api/project/image 仍可用。"""
+    image_id = params.get("doc_id")
+    if not image_id:
+        raise ValueError("missing image_id")
+    info = await extractor._fetch_image_info(params["project_id"], image_id)
+    design = {
+        "index": 1,
+        "id": image_id,
+        "name": info.get("name") or "",
+        "width": info.get("width"),
+        "height": info.get("height"),
+        "url": info.get("url"),
+        "has_comment": bool(info.get("has_comment", False)),
+        "update_time": info.get("update_time"),
+        "sectors": [],
+    }
+    return {
+        "status": "success",
+        "project_name": info.get("project_name") or "",
+        "total_sectors": 0,
+        "ungrouped_design_count": 1,
+        "sectors": [],
+        "total_designs": 1,
+        "designs": [design],
+        "list_api_bypassed": True,
+    }
+
+
+async def _get_designs_internal(extractor: LanhuExtractor, url: str, include_sector_paths: bool = False) -> dict:
     """内部函数：获取设计图列表"""
     # 解析URL获取参数
     params = extractor.parse_url(url)
@@ -2910,6 +3422,13 @@ async def _get_designs_internal(extractor: LanhuExtractor, url: str) -> dict:
         sector_data = sector_response.json()
 
         if sector_data.get('code') == '00000':
+            if include_sector_paths and not isinstance(sector_data.get('data', {}).get('sectors'), list):
+                raise ValueError("Invalid sector list")
+            if include_sector_paths and any(
+                not isinstance(sector, dict) or not sector.get('id') or not isinstance(sector.get('images'), list)
+                for sector in sector_data['data']['sectors']
+            ):
+                raise ValueError("Invalid sector entry")
             sector_list, image_sector_map = _normalize_design_sectors(
                 sector_data.get('data', {}).get('sectors', [])
             )
@@ -2918,12 +3437,39 @@ async def _get_designs_internal(extractor: LanhuExtractor, url: str) -> dict:
     except Exception as e:
         sector_warning = str(e)
 
-    # 发送请求
+    # 发送请求。非原生/导入项目的列表接口常返回 HTTP 418，此时若 URL 带了
+    # image_id（detailDetach），改走单图接口，避免切图和分析被列表接口卡住。
     response = await extractor.client.get(api_url)
-    response.raise_for_status()
+    try:
+        response.raise_for_status()
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code == 418 and params.get("doc_id"):
+            fallback = await _designs_from_single_image(extractor, params)
+            if sector_warning:
+                fallback["sector_warning"] = f"Failed to load project sectors: {sector_warning}"
+            return fallback
+        if exc.response.status_code == 418:
+            return {
+                "status": "error",
+                "message": (
+                    "Design list API returned HTTP 418 (common for Sketch/imported projects). "
+                    "Open the specific design (detailDetach URL with image_id) and retry, "
+                    "or call lanhu_get_design_slices / lanhu_get_design_overview with that URL."
+                ),
+            }
+        raise
+
     data = response.json()
 
     if data.get('code') != '00000':
+        if params.get("doc_id"):
+            try:
+                fallback = await _designs_from_single_image(extractor, params)
+                if sector_warning:
+                    fallback["sector_warning"] = f"Failed to load project sectors: {sector_warning}"
+                return fallback
+            except Exception:
+                pass
         return {
             'status': 'error',
             'message': data.get('msg', 'Unknown error')
@@ -2932,6 +3478,16 @@ async def _get_designs_internal(extractor: LanhuExtractor, url: str) -> dict:
     # 提取设计图信息
     project_data = data.get('data', {})
     images = project_data.get('images', [])
+    if include_sector_paths and (
+        not isinstance(project_data.get('images'), list)
+        or not isinstance(project_data.get('name') or '', str)
+        or any(
+            not isinstance(img, dict) or not isinstance(img.get('id'), str) or not img['id']
+            or not isinstance(img.get('name') or '', str)
+            for img in images
+        )
+    ):
+        raise ValueError("Invalid design list")
 
     design_list = []
     for idx, img in enumerate(images, 1):
@@ -2947,6 +3503,8 @@ async def _get_designs_internal(extractor: LanhuExtractor, url: str) -> dict:
             'update_time': img.get('update_time'),
             'sectors': [sector.get('name') for sector in design_sectors if sector.get('name')]
         })
+        if include_sector_paths:
+            design_list[-1]['sector_paths'] = [sector['path'] for sector in design_sectors]
 
     result = {
         'status': 'success',
@@ -2964,37 +3522,264 @@ async def _get_designs_internal(extractor: LanhuExtractor, url: str) -> dict:
     return result
 
 
+def _team_search_text(value: str) -> str:
+    """Normalize search text without changing the source labels returned to callers."""
+    return unicodedata.normalize("NFKC", value).strip().casefold()
+
+
+def _team_search_id(url: Optional[str], team_id: Optional[str]) -> str:
+    """Resolve a team reference independently of the project-only URL parser."""
+    explicit = (team_id or "").strip()
+    from_url = ""
+    if url is not None:
+        parsed = urlparse(url)
+        if parsed.scheme != "https" or parsed.netloc != "lanhuapp.com":
+            raise ValueError("url must be an HTTPS lanhuapp.com team link")
+        query = parsed.fragment.split("?", 1)[1] if "?" in parsed.fragment else parsed.query
+        values = parse_qs(query, keep_blank_values=True).get("tid", [])
+        if len(values) != 1 or not values[0].strip():
+            raise ValueError("url must contain exactly one non-empty tid")
+        from_url = values[0].strip()
+    if explicit and from_url and explicit != from_url:
+        raise ValueError("team_id conflicts with the URL tid")
+    resolved = explicit or from_url
+    if not resolved:
+        raise ValueError("Provide url or team_id")
+    return resolved
+
+
+async def _list_team_design_projects(extractor: LanhuExtractor, team_id: str) -> List[dict]:
+    """Read the workbench's complete flat file list and keep unique design projects."""
+    response = await extractor.client.post(
+        "https://lanhuapp.com/workbench/api/workbench/abstractfile/list",
+        json={"tenantId": team_id, "fid": "all"},
+    )
+    response.raise_for_status()
+    payload = response.json()
+    if not isinstance(payload, dict) or str(payload.get("code")) not in {"0", "00000"}:
+        raise ValueError("Team project list unavailable")
+    files = payload.get("data")
+    if not isinstance(files, list):
+        raise ValueError("Invalid team project list")
+    projects = {}
+    for item in files:
+        if not isinstance(item, dict):
+            raise ValueError("Invalid team project entry")
+        if item.get("sourceType") != "dc_prj":
+            continue
+        project_id = item.get("sourceId")
+        if not isinstance(project_id, str) or not project_id.strip():
+            raise ValueError("Missing design project ID")
+        if not isinstance(item.get("sourceName") or "", str):
+            raise ValueError("Invalid design project name")
+        projects.setdefault(project_id, {"id": project_id, "name": item.get("sourceName") or ""})
+    return list(projects.values())
+
+
+def _team_search_error_code(error: Exception) -> str:
+    """Return bounded diagnostics without exposing response bodies or authenticated URLs."""
+    if isinstance(error, httpx.HTTPStatusError):
+        return f"HTTP_{error.response.status_code}"
+    if isinstance(error, httpx.RequestError):
+        return "NetworkError"
+    return "InvalidResponse"
+
+
+@mcp.tool()
+async def lanhu_search_team_designs(
+    keyword: Annotated[str, "Non-empty design or group name keyword; NFKC/case-insensitive substring match"],
+    url: Annotated[
+        Optional[str], "Team link, e.g. https://lanhuapp.com/dashboard/#/item?tid=xxx; pid is unnecessary"
+    ] = None,
+    team_id: Annotated[Optional[str], "Team ID; required when url is omitted; must agree with URL tid"] = None,
+    limit: Annotated[int, "Results per page, 1-200; pagination slices a freshly scanned, sorted result list"] = 50,
+    offset: Annotated[int, "Non-negative offset into matched designs"] = 0,
+) -> dict:
+    """Search design and group names across accessible projects in one explicit team.
+
+    Use when only the application/design name and team link are known. No browser or
+    project ID is required. Each call scans project metadata (up to four projects at
+    once), then sorts and paginates matches; it does not download images. Repeated
+    pages rescan current data, so concurrent edits may move results between pages.
+    Check complete/failed_projects: group failures can hide group-only matches.
+    Use project_url + design_id with lanhu_get_design_overview; use project_url +
+    design_name with lanhu_get_design_slices only after disambiguating duplicate names.
+    """
+    try:
+        resolved_team = _team_search_id(url, team_id)
+        needle = _team_search_text(keyword)
+        if not needle:
+            raise ValueError("keyword must not be empty")
+        if type(limit) is not int or not 1 <= limit <= 200:
+            raise ValueError("limit must be an integer from 1 to 200")
+        if type(offset) is not int or offset < 0:
+            raise ValueError("offset must be a non-negative integer")
+    except ValueError as error:
+        return {"status": "error", "complete": False, "error_code": "InvalidArguments", "message": str(error)}
+
+    extractor = LanhuExtractor()
+    try:
+        try:
+            projects = await _list_team_design_projects(extractor, resolved_team)
+        except Exception as error:
+            return {
+                "status": "error",
+                "complete": False,
+                "error_code": _team_search_error_code(error),
+                "message": "Could not list team projects; no complete search was performed.",
+            }
+
+        semaphore = asyncio.Semaphore(4)
+
+        async def search_project(project: dict) -> tuple[List[dict], List[dict], bool]:
+            """Collect one project's matches and explicitly report incomplete metadata."""
+            project_url = "https://lanhuapp.com/web/#/item/project/stage?" + urlencode(
+                {"tid": resolved_team, "pid": project["id"]}
+            )
+            failure = {"project_id": project["id"], "project_name": project["name"]}
+            async with semaphore:
+                try:
+                    data = await _get_designs_internal(extractor, project_url, include_sector_paths=True)
+                    if data.get("status") != "success":
+                        raise ValueError("Design list unavailable")
+                    matches = {}
+                    for design in data["designs"]:
+                        paths = design["sector_paths"]
+                        matching_paths = [path for path in paths if needle in _team_search_text(path)]
+                        matched_by = []
+                        if needle in _team_search_text(design.get("name") or ""):
+                            matched_by.append("design_name")
+                        if matching_paths:
+                            matched_by.append("sector_name")
+                        if not matched_by:
+                            continue
+                        design_url = "https://lanhuapp.com/web/#/item/project/detailDetach?" + urlencode(
+                            {"tid": resolved_team, "pid": project["id"], "image_id": design["id"]}
+                        )
+                        matches.setdefault(
+                            design["id"],
+                            {
+                                "project_id": project["id"],
+                                "project_name": data.get("project_name") or project["name"],
+                                "design_id": design["id"],
+                                "design_name": design.get("name") or "",
+                                "sector_paths": paths,
+                                "matched_by": matched_by,
+                                "matched_sector_paths": matching_paths,
+                                "project_url": project_url,
+                                "design_url": design_url,
+                                "thumbnail_url": design.get("url"),
+                                "update_time": design.get("update_time"),
+                            },
+                        )
+                    failures = []
+                    if data.get("sector_warning"):
+                        failures.append({**failure, "stage": "sectors", "error_code": "GroupListUnavailable"})
+                    return list(matches.values()), failures, True
+                except Exception as error:
+                    return [], [{**failure, "stage": "designs", "error_code": _team_search_error_code(error)}], False
+
+        batches = await asyncio.gather(*(search_project(project) for project in projects))
+        matches = [match for batch, _, _ in batches for match in batch]
+        failures = [failure for _, batch, _ in batches for failure in batch]
+        matches.sort(
+            key=lambda item: (
+                _team_search_text(item["project_name"]),
+                _team_search_text(item["design_name"]),
+                item["project_id"],
+                item["design_id"],
+            )
+        )
+        has_more = offset + limit < len(matches)
+        return {
+            "status": "partial" if failures else "success",
+            "complete": not failures,
+            "team_id": resolved_team,
+            "keyword": keyword,
+            "total_projects": len(projects),
+            "searched_projects": sum(done for _, _, done in batches),
+            "failed_projects": failures,
+            "total_matches": len(matches),
+            "offset": offset,
+            "limit": limit,
+            "has_more": has_more,
+            "next_offset": offset + limit if has_more else None,
+            "designs": matches[offset : offset + limit],
+        }
+    finally:
+        await extractor.close()
+
+
 @mcp.tool()
 async def lanhu_get_designs(
     url: Annotated[str, "Lanhu URL WITHOUT docId (indicates UI design project, not PRD). Example: https://lanhuapp.com/web/#/item/project/stage?tid=xxx&pid=xxx. Required param: pid. tid is optional. Supports detailDetach format: ?pid=xxx&image_id=xxx"],
+    offset: Annotated[int, "Pagination offset into the (filtered) design list. Use with next_offset from a previous response to page through large projects"] = 0,
+    limit: Annotated[Optional[int], "Page size (1-100). OMIT to return ALL designs (legacy behavior, may exceed client output budget on large projects). Pass e.g. 50 to page through with offset"] = None,
+    sector: Annotated[Optional[str], "Filter by sector/group name (case-insensitive substring, e.g. '院级理论考试'). See 'sectors' in the response for available groups"] = None,
+    search: Annotated[Optional[str], "Filter designs by name (case-insensitive substring, e.g. '预约'). Use this to locate designs in large projects instead of paging through everything"] = None,
 ) -> dict:
     """
     [UI Design] Get Lanhu UI design image list - CALL THIS FIRST before analyzing designs
-    
+
     USE THIS WHEN user says: UI设计图, 设计图, 设计稿, 视觉设计, UI稿, 看看设计, 帮我看设计图, 设计评审
     DO NOT USE for: 切图, 图标, 素材 (use lanhu_get_design_slices instead)
-    
+
     Purpose: Get list of UI design images from designers. Must call this BEFORE lanhu_get_ai_analyze_design_result.
-    
+
+    Large projects (100+ designs):
+    1. Prefer search (by name) or sector (by group) to narrow down instead of listing everything
+    2. Or page with limit + offset; response includes matched/returned/next_offset/truncated.
+       'index' in each design is the GLOBAL index of the full list (stable across pages/filters),
+       usable directly as design_names in lanhu_get_ai_analyze_design_result
+    3. Without limit, ALL designs are returned and the response may be cut off by the client
+       output budget (a top-of-response warning is included when this risk exists)
+
     Returns:
         Design image list and project metadata
     """
     extractor = LanhuExtractor()
     try:
         result = await _get_designs_internal(extractor, url)
-        
-        # Add AI suggestion when there are many designs (>8)
-        if result['status'] == 'success':
-            total_designs = result.get('total_designs', 0)
-            if total_designs > 8:
-                result['ai_suggestion'] = {
-                    'notice': f'This project contains {total_designs} design images, which is quite a lot',
-                    'recommendation': 'Ask user whether to download all designs or specific ones first.',
-                    'user_prompt_template': f'该项目包含 {total_designs} 个设计图。请选择：\n1. 下载全部 {total_designs} 个设计图（完整查看所有UI）\n2. 下载关键设计图（请指定需要的设计图）',
-                    'language_note': 'Respond in Chinese when talking to user'
-                }
-        
-        return result
+        if result['status'] != 'success':
+            return result
+
+        # 分页元数据放在 designs 之前：客户端截断只砍尾部，引导信息得以幸存
+        all_designs = result.pop('designs')
+        total_designs = result.pop('total_designs')
+        filtered = _filter_designs(all_designs, sector=sector, search=search)
+        page, meta = _paginate_designs(filtered, offset=offset, limit=limit)
+
+        response = dict(result)
+        response['total_designs'] = total_designs
+        response.update(meta)
+        if sector is not None:
+            response['sector'] = sector
+        if search is not None:
+            response['search'] = search
+
+        suggestion = {}
+        if meta['matched'] == 0:
+            suggestion['notice'] = 'No designs matched the given sector/search filters'
+            suggestion['recommendation'] = 'Re-call without filters, or adjust the sector/search keyword.'
+        elif meta['matched'] > 8:
+            suggestion['notice'] = f'This project contains {meta["matched"]} matching design images, which is quite a lot'
+            suggestion['recommendation'] = 'Ask user whether to download all designs or specific ones first.'
+            suggestion['user_prompt_template'] = f'共匹配到 {meta["matched"]} 个设计图。请选择：\n1. 下载全部匹配的设计图（完整查看所有UI）\n2. 下载关键设计图（请指定需要的设计图）'
+            suggestion['language_note'] = 'Respond in Chinese when talking to user'
+        if meta['truncated']:
+            suggestion['pagination'] = (f'List truncated: showing {meta["returned"]} of {meta["matched"]} designs. '
+                                        f'Re-call with offset={meta["next_offset"]} and the same limit/sector/search to get the next page.')
+        elif limit is None and meta['matched'] > 100:
+            suggestion['client_truncation_risk'] = (f'{meta["matched"]} designs likely exceed the client output budget, '
+                                                    'the response may be cut off. Re-call with limit=50 (plus offset to page), '
+                                                    'or narrow down with search/sector.')
+        if suggestion:
+            response['ai_suggestion'] = suggestion
+
+        # designs 放最后：客户端截断只砍尾部，元数据与引导信息得以幸存
+        response['designs'] = page
+
+        return response
     finally:
         await extractor.close()
 
@@ -3025,63 +3810,28 @@ async def lanhu_get_ai_analyze_design_result(
 
         designs = designs_data['designs']
 
-        # 确定要截图的设计图：
-        # 1. 'all' - 所有设计图
-        # 2. 数字序号 - 第 N 个设计图（按 index 字段）
-        # 3. 精确名称 - 按 name 字段精确匹配
-        # 4. URL 中的 image_id - 按 id 字段匹配（当 design_names 为空或 None 时自动使用）
-        if isinstance(design_names, str) and design_names.lower() == 'all':
-            target_designs = designs
-        else:
-            if isinstance(design_names, str):
-                design_names = [design_names]
-            seen_ids = set()
-            target_designs = []
-
-            # 如果 design_names 为空或 None，尝试使用 URL 中的 image_id
-            image_id_from_url = params.get('doc_id')  # parse_url 会把 image_id 解析为 doc_id
-
-            for name in (design_names or []):
-                name_str = str(name).strip()
-                if name_str.isdigit():
-                    n = int(name_str)
-                    for d in designs:
-                        if d.get('index') == n and d['id'] not in seen_ids:
-                            target_designs.append(d)
-                            seen_ids.add(d['id'])
-                            break
-                else:
-                    for d in designs:
-                        if d['name'] == name_str and d['id'] not in seen_ids:
-                            target_designs.append(d)
-                            seen_ids.add(d['id'])
-                            break
-
-            # 如果没有通过 design_names 匹配到设计图，尝试使用 URL 中的 image_id
-            if not target_designs and image_id_from_url:
-                for d in designs:
-                    if d.get('id') == image_id_from_url:
-                        target_designs.append(d)
-                        break
-
-        if not target_designs:
-            available_names = []
-            for design in designs:
-                if design.get('sectors'):
-                    available_names.append(f"{design['name']} [{', '.join(design['sectors'])}]")
-                else:
-                    available_names.append(design['name'])
-            return [
-                f"⚠️ No matching design found\n\nAvailable designs:\n" + "\n".join(f"  • {name}" for name in available_names)]
+        # image_id in the URL is the stable identity. Names are labels and may duplicate.
+        resolved = _resolve_target_designs(
+            designs,
+            names=design_names,
+            image_id=params.get('doc_id'),
+            allow_all=True,
+            allow_substring=False,
+        )
+        if resolved['status'] != 'ok':
+            return [_format_resolve_failure(resolved, designs)]
+        target_designs = resolved['designs']
+        resolve_warning = resolved.get('warning')
 
         # 设置输出目录（内部实现，自动管理）
-        output_dir = DATA_DIR / 'lanhu_designs' / params['project_id']
+        # 设计图同样按调用者凭证隔离，避免跨账号读到对方的私有设计稿。
+        output_dir = _scoped_data_dir(getattr(extractor, "credentials", None) or resolve_credentials()) / 'lanhu_designs' / params['project_id']
         output_dir.mkdir(parents=True, exist_ok=True)
 
         # 下载设计图并生成HTML
         image_results = []
         html_results = []
-        
+
         for design in target_designs:
             # 文件名中的 / 替换为 _ 避免路径问题（display name 保留原始值）
             safe_design_name = design['name'].replace('/', '_')
@@ -3116,7 +3866,7 @@ async def lanhu_get_ai_analyze_design_result(
                     'sectors': design.get('sectors', []),
                     'error': str(e)
                 })
-            
+
             # ===== 2. 获取Schema并生成HTML =====
             try:
                 # 获取设计图Schema JSON
@@ -3125,20 +3875,20 @@ async def lanhu_get_ai_analyze_design_result(
                     params.get('team_id'),
                     params['project_id']
                 )
-                
+
                 # 转换为 HTML 并压缩（与 TS 端一致，减少 token）
                 html_code = minify_html(convert_lanhu_to_html(schema_json))
-                
+
                 # 远程图片 URL 替换为本地路径，生成下载映射表
                 html_code, image_url_mapping = _localize_image_urls(html_code, design['name'])
-                
+
                 # 保存HTML文件（文件名中的 / 替换为 _）
                 html_filename = f"{design['name'].replace('/', '_')}.html"
                 html_filepath = output_dir / html_filename
-                
+
                 with open(html_filepath, 'w', encoding='utf-8') as f:
                     f.write(html_code)
-                
+
                 html_results.append({
                     'success': True,
                     'design_name': design['name'],
@@ -3197,6 +3947,8 @@ async def lanhu_get_ai_analyze_design_result(
 
         # Build return content
         content = []
+        if resolve_warning:
+            content.append(f"⚠️ {resolve_warning}")
 
         # Add summary text (包含图片和HTML信息)
         html_success_count = len([r for r in html_results if r['success']])
@@ -3221,7 +3973,7 @@ async def lanhu_get_ai_analyze_design_result(
         success_image_results = [r for r in image_results if r['success']]
         success_html_results = {r['design_name']: r for r in html_results if r['success']}
         failed_html_by_name = {r['design_name']: r for r in html_results if not r['success']}
-        
+
         for idx, img_r in enumerate(success_image_results, 1):
             summary_text += f"\n--- 设计图 {idx}：{img_r['design_name']} ---\n"
             if img_r.get('sectors'):
@@ -3319,12 +4071,12 @@ async def lanhu_get_ai_analyze_design_result(
             r for r in html_results
             if not r['success'] and not r.get('sketch_html') and not r.get('sketch_annotations')
         ]
-        
+
         if failed_image_results:
             summary_text += f"\n⚠️ Failed to download {len(failed_image_results)} images:\n"
             for r in failed_image_results:
                 summary_text += f"  ✗ {r['design_name']}: {r.get('error', 'Unknown')}\n"
-        
+
         if failed_html_results:
             summary_text += f"\n⚠️ Failed to generate {len(failed_html_results)} HTML codes (no fallback available):\n"
             for r in failed_html_results:
@@ -3344,110 +4096,106 @@ async def lanhu_get_ai_analyze_design_result(
 
 @mcp.tool()
 async def lanhu_get_design_slices(
-        url: Annotated[str, "Lanhu URL WITHOUT docId (indicates UI design project). Example: https://lanhuapp.com/web/#/item/project/stage?tid=xxx&pid=xxx. Required param: pid. tid is optional. Supports detailDetach format: ?pid=xxx&image_id=xxx"],
-        design_name: Annotated[str, "Exact design name (single design only, NOT 'all'). Example: '首页设计', '登录页'. Must match exactly with name from lanhu_get_designs result!"],
+        url: Annotated[str, "Lanhu URL WITHOUT docId (indicates UI design project). Example: https://lanhuapp.com/web/#/item/project/stage?tid=xxx&pid=xxx. Required param: pid. tid is optional. Prefer detailDetach with image_id when selecting a board."],
+        design_name: Annotated[Optional[str], "Design name or index. Optional when the URL has image_id (image_id wins). Duplicate names return ambiguous candidates instead of the first hit."] = None,
         include_metadata: Annotated[bool, "Include color, opacity, shadow info"] = True,
+        kind: Annotated[str, "Slice kind: exported_asset (default, designer-marked exports), image_fill, render_fallback, or all"] = "exported_asset",
 ) -> dict:
     """
     [UI Slices/Assets] Get slice/asset info from Lanhu design for download
-    
+
     USE THIS WHEN user says: 切图, 下载切图, 图标, icon, 素材, 资源, 导出切图, 下载素材, 获取图标
     DO NOT USE for: 看设计图, 设计评审 (use lanhu_get_designs or lanhu_get_design_overview instead)
-    
-    WORKFLOW: First call lanhu_get_designs to get design list, then call this to get slices from specific design.
-    
+
+    WORKFLOW: Prefer a detailDetach URL with image_id. Names are labels; duplicates are not
+    silently resolved to the first board. Default kind is designer-exported assets only so
+    the count matches Lanhu's slice panel; pass kind=all to include fills.
+
     Returns:
-        Slice list with download URLs, AI will handle smart naming and batch download
+        Slice list with download URLs. Prefer lanhu_export_design_assets to download files.
     """
     extractor = LanhuExtractor()
     try:
-        # 1. 获取设计图列表
-        designs_data = await _get_designs_internal(extractor, url)
-
-        if designs_data['status'] != 'success':
+        if kind not in SLICE_KINDS:
             return {
                 'status': 'error',
-                'message': designs_data.get('message', 'Failed to get designs')
+                'message': 'kind must be exported_asset, render_fallback, image_fill, or all',
             }
 
         # 2. 解析URL获取参数（提前解析，用于后续匹配和 API 调用）
         params = extractor.parse_url(url)
         image_id_from_url = params.get('doc_id')  # parse_url 会把 image_id 解析为 doc_id
 
-        # 3. 查找指定的设计图
-        # 支持：精确名称匹配、index 数字匹配、模糊/归一化匹配、image_id 匹配
-        target_design = None
-        design_name_stripped = design_name.strip()
+        # 1. 获取设计图列表。列表接口 418 时，带 image_id 的 URL 会走单图兜底。
+        designs_data = await _get_designs_internal(extractor, url)
 
-        # 3a. 尝试按 index 数字匹配
-        if design_name_stripped.isdigit():
-            idx = int(design_name_stripped)
-            for design in designs_data['designs']:
-                if design.get('index') == idx:
-                    target_design = design
-                    break
-
-        # 3b. 尝试精确名称匹配
-        if not target_design:
-            for design in designs_data['designs']:
-                if design['name'] == design_name_stripped:
-                    target_design = design
-                    break
-
-        # 3c. 尝试归一化引号后匹配（解决框架转换中文引号的问题）
-        if not target_design:
-            import unicodedata
-            def normalize_quotes(s):
-                return s.replace('\u201c', '"').replace('\u201d', '"').replace('\u2018', "'").replace('\u2019', "'")
-            normalized_input = normalize_quotes(design_name_stripped)
-            for design in designs_data['designs']:
-                if normalize_quotes(design['name']) == normalized_input:
-                    target_design = design
-                    break
-
-        # 3d. 尝试子串包含匹配（输入是设计名的一部分）
-        if not target_design:
-            matches = [d for d in designs_data['designs'] if design_name_stripped in d['name']]
-            if len(matches) == 1:
-                target_design = matches[0]
-
-        # 3e. 如果名称没匹配到，尝试使用 URL 中的 image_id
-        if not target_design and image_id_from_url:
-            for design in designs_data['designs']:
-                if design.get('id') == image_id_from_url:
-                    target_design = design
-                    break
-
-        if not target_design:
-            available_names = [d['name'] for d in designs_data['designs']]
+        if designs_data['status'] != 'success':
+            if not image_id_from_url:
+                return {
+                    'status': 'error',
+                    'message': designs_data.get('message', 'Failed to get designs')
+                }
+            slices_data = await extractor.get_design_slices_info(
+                image_id=image_id_from_url,
+                team_id=params.get('team_id'),
+                project_id=params['project_id'],
+                include_metadata=include_metadata,
+                kind=kind,
+            )
             return {
-                'status': 'error',
-                'message': f"Design '{design_name}' does not exist",
-                'available_designs': available_names
+                'status': 'success',
+                **slices_data,
+                'ai_workflow_guide': {
+                    "next_tools": ["lanhu_get_design_overview", "lanhu_inspect_design_region", "lanhu_export_design_assets"],
+                    "identity": "Select stable design/node/asset IDs; layer names are labels only.",
+                    "quality": "Use original source bytes and verify actual dimensions; 2x is not always the original scale.",
+                    "automation": "Use the caller's existing platform and quality preferences without repeated prompts.",
+                    "legacy_scope": "This tool lists URLs. Use the new export tool to download, validate and bundle assets.",
+                    "list_api_bypassed": True,
+                },
             }
 
-        # 4. 获取切图信息
+        resolved = _resolve_target_designs(
+            designs_data['designs'],
+            names=design_name,
+            image_id=image_id_from_url,
+            allow_all=False,
+            allow_substring=True,
+        )
+        if resolved['status'] != 'ok':
+            payload = {
+                'status': 'error' if resolved['status'] == 'not_found' else resolved['status'],
+                'message': resolved['message'],
+            }
+            if resolved.get('candidates'):
+                payload['candidates'] = resolved['candidates']
+            if resolved['status'] == 'not_found':
+                payload['available_designs'] = [d.get('name') for d in designs_data['designs']]
+            return payload
+
+        target_design = resolved['designs'][0]
         slices_data = await extractor.get_design_slices_info(
             image_id=target_design['id'],
             team_id=params.get('team_id'),
             project_id=params['project_id'],
-            include_metadata=include_metadata
+            include_metadata=include_metadata,
+            kind=kind,
         )
 
-        # Legacy metadata stays available; the new workflow performs verified downloads.
-        ai_workflow_guide = {
-            "next_tools": ["lanhu_get_design_overview", "lanhu_inspect_design_region", "lanhu_export_design_assets"],
-            "identity": "Select stable design/node/asset IDs; layer names are labels only.",
-            "quality": "Use original source bytes and verify actual dimensions; 2x is not always the original scale.",
-            "automation": "Use the caller's existing platform and quality preferences without repeated prompts.",
-            "legacy_scope": "This tool lists URLs. Use the new export tool to download, validate and bundle assets.",
-        }
-
-        return {
+        response = {
             'status': 'success',
             **slices_data,
-            'ai_workflow_guide': ai_workflow_guide
+            'ai_workflow_guide': {
+                "next_tools": ["lanhu_get_design_overview", "lanhu_inspect_design_region", "lanhu_export_design_assets"],
+                "identity": "Select stable design/node/asset IDs; layer names are labels only.",
+                "quality": "Use original source bytes and verify actual dimensions; 2x is not always the original scale.",
+                "automation": "Use the caller's existing platform and quality preferences without repeated prompts.",
+                "legacy_scope": "This tool lists URLs. Use the new export tool to download, validate and bundle assets.",
+            },
         }
+        if resolved.get('warning'):
+            response['warning'] = resolved['warning']
+        return response
 
     except Exception as e:
         return {
@@ -3457,8 +4205,10 @@ async def lanhu_get_design_slices(
     finally:
         await extractor.close()
 
-# Versioned visual evidence. Full overview/inspect/export tools require
-# the packaged ``lanhu_design`` modules (also embedded in this file).
+
+
+# Versioned visual evidence. Full design tools require the packaged lanhu_design modules;
+# the embedded payload still allows a single-file upgrade path.
 try:
     from lanhu_design.service import DesignError, DesignService
     from lanhu_design import __version__
@@ -3467,7 +4217,7 @@ except ModuleNotFoundError as exc:
     if missing_name != "PIL" and missing_name != "lanhu_design" and not missing_name.startswith("lanhu_design."):
         raise
 
-    __version__ = "1.8.7"
+    __version__ = "1.10.2"
     DesignService = None
 
     class DesignError(Exception):
@@ -3475,10 +4225,36 @@ except ModuleNotFoundError as exc:
             super().__init__(message)
             self.code = code
 
-_design_service = (
-    DesignService(DATA_DIR / "design_context", COOKIE, DDS_COOKIE, HTTP_TIMEOUT)
-    if DesignService is not None else None
-)
+_design_services: dict[str, "DesignService"] = {}
+_design_services_lock = threading.Lock()
+# Explicit override entrypoint for tests/single-tenant injection.
+# When set, all callers share it and per-request credential isolation is skipped.
+_design_service = None
+
+
+def get_design_service() -> "DesignService":
+    """按本次调用者的凭证返回对应的设计上下文服务。
+
+    DesignService 内部用 cookie 哈希做缓存命名空间，所以一个账号一个实例即可；
+    实例本身无状态，可跨请求复用。这里按凭证指纹缓存实例，避免每次调用都重建
+    目录索引，同时保证不同账号拿到的是完全隔离的缓存根目录。
+    """
+    if _design_service is not None:
+        return _design_service
+    if DesignService is None:
+        raise DesignError("DesignModulesMissing", "Install the full package (including lanhu_design) to use versioned design tools.")
+    credentials = resolve_credentials()
+    service = _design_services.get(credentials.namespace)
+    if service is not None:
+        return service
+    with _design_services_lock:
+        service = _design_services.get(credentials.namespace)
+        if service is None:
+            service = DesignService(
+                DATA_DIR / "design_context", credentials.cookie, credentials.dds_cookie, HTTP_TIMEOUT
+            )
+            _design_services[credentials.namespace] = service
+    return service
 
 
 def _design_failure(exc: Exception) -> dict:
@@ -3511,11 +4287,10 @@ async def lanhu_get_design_overview(
     classification is performed. All later calls use the returned snapshot_id.
     """
     try:
-        if _design_service is None:
-            raise DesignError("DesignModulesMissing", "Install the full package (including lanhu_design) to use versioned design tools.")
-        prepared = await _design_service.prepare(url, design_id, version_id)
-        result = _design_service.query(prepared["snapshot_id"], offset=offset, limit=limit,
-                                       annotate=annotate, include_styles=False)
+        service = get_design_service()
+        prepared = await service.prepare(url, design_id, version_id)
+        result = service.query(prepared["snapshot_id"], offset=offset, limit=limit,
+                               annotate=annotate, include_styles=False)
         return _visual_tool_content({**prepared, **result,
                                      "font_requirements": prepared["font_requirements"],
                                      "selected_font_requirements": result["font_requirements"]})
@@ -3537,12 +4312,11 @@ async def lanhu_inspect_design_region(
     Choose assets by visual evidence and IDs; names need not be meaningful.
     """
     try:
-        if _design_service is None:
-            raise DesignError("DesignModulesMissing", "Install the full package (including lanhu_design) to use versioned design tools.")
+        service = get_design_service()
         if not region and not node_ids:
             raise DesignError("RegionRequired", "Specify a source-canvas region or node_ids.")
-        result = await _design_service.inspect(snapshot_id, region=region, node_ids=node_ids, offset=offset,
-                                               limit=limit, annotate=annotate, include_hidden=include_hidden)
+        result = await service.inspect(snapshot_id, region=region, node_ids=node_ids, offset=offset,
+                                       limit=limit, annotate=annotate, include_hidden=include_hidden)
         return _visual_tool_content(result)
     except Exception as exc:
         return [TextContent(type="text", text=json.dumps(_design_failure(exc), ensure_ascii=False))]
@@ -3563,9 +4337,7 @@ async def lanhu_export_design_assets(
     into its project. A server cache path is not a client path. Partial exports list failures.
     """
     try:
-        if _design_service is None:
-            raise DesignError("DesignModulesMissing", "Install the full package (including lanhu_design) to use versioned design tools.")
-        return await _design_service.export(snapshot_id, asset_ids, kind, target_dpr, format_preference)
+        return await get_design_service().export(snapshot_id, asset_ids, kind, target_dpr, format_preference)
     except Exception as exc:
         return _design_failure(exc)
 
@@ -3573,28 +4345,29 @@ async def lanhu_export_design_assets(
 @mcp.resource("lanhu://design/{snapshot_id}/preview/{preview_id}", mime_type="image/png")
 def lanhu_design_preview(snapshot_id: str, preview_id: str) -> bytes:
     """The exact crop generated by a visual design query."""
-    if _design_service is None:
-        raise DesignError("DesignModulesMissing", "Install the full package to use design resources.")
-    return _design_service.artifact(snapshot_id, "preview", preview_id)
+    return get_design_service().artifact(snapshot_id, "preview", preview_id)
 
 
 @mcp.resource("lanhu://design/{snapshot_id}/bundle/{bundle_id}", mime_type="application/zip")
 def lanhu_design_bundle(snapshot_id: str, bundle_id: str) -> bytes:
     """Verified original assets and their portable manifest; install on the client."""
-    if _design_service is None:
-        raise DesignError("DesignModulesMissing", "Install the full package to use design resources.")
-    return _design_service.artifact(snapshot_id, "bundle", bundle_id)
+    return get_design_service().artifact(snapshot_id, "bundle", bundle_id)
 
 
 def main():
     """Console entry point, also used by python lanhu_mcp_server.py."""
     import argparse
 
+    # docker run --env-file 不剥离引号，SERVER_HOST="0.0.0.0" 会原样进入环境变量
+    def env_str(name: str, default: str) -> str:
+        value = os.getenv(name, default)
+        return value.strip('"\'') if value else value
+
     parser = argparse.ArgumentParser(description="Lanhu MCP: versioned design context and asset delivery")
     parser.add_argument("--version", action="version", version=__version__)
-    parser.add_argument("--transport", choices=("http", "stdio"), default=os.getenv("MCP_TRANSPORT", "http").lower())
-    parser.add_argument("--host", default=os.getenv("SERVER_HOST", "0.0.0.0"))
-    parser.add_argument("--port", type=int, default=int(os.getenv("SERVER_PORT", "8000")))
+    parser.add_argument("--transport", choices=("http", "stdio"), default=env_str("MCP_TRANSPORT", "http").lower())
+    parser.add_argument("--host", default=env_str("SERVER_HOST", "0.0.0.0"))
+    parser.add_argument("--port", type=int, default=int(env_str("SERVER_PORT", "8000")))
     args = parser.parse_args()
     # 运行MCP服务器
     # 默认使用HTTP传输；设置 MCP_TRANSPORT=stdio 时可由MCP客户端按需拉起。
@@ -3604,14 +4377,25 @@ def main():
         SERVER_HOST = args.host
         SERVER_PORT = args.port
         mcp_url = f"http://localhost:{SERVER_PORT}/mcp"
-        print(f"\nCursor MCP 配置示例（端口来自 .env 的 SERVER_PORT={SERVER_PORT}）：")
-        print("{")
-        print('  "mcpServers": {')
-        print('    "lanhu": {')
-        print(f'      "url": "{mcp_url}"')
-        print("    }")
-        print("  }")
-        print("}\n")
+        env_cookie = _normalize_cookie(COOKIE)
+        has_env_cookie = bool(env_cookie) and env_cookie != DEFAULT_COOKIE
+        print(f"\n蓝湖 MCP 服务已启动：{mcp_url}")
+        if has_env_cookie:
+            print("当前为共享账号模式：请求未携带 X-Lanhu-Cookie 时，会使用服务端环境变量里的 Cookie。")
+        else:
+            print("当前为多租户模式：服务端未配置 LANHU_COOKIE，客户端必须在请求头里带自己的 Cookie。")
+        print("\n客户端通过请求头携带自己的蓝湖 Cookie（不会出现在 URL 和访问日志里）：")
+        print("\n  Claude Code (~/.claude.json)：")
+        print('    {"mcpServers": {"lanhu": {"type": "http", "url": "%s",' % mcp_url)
+        print('      "headers": {"X-Lanhu-Cookie": "${LANHU_COOKIE}"}}}}')
+        print("\n  Codex (~/.codex/config.toml)：")
+        print('    [mcp_servers.lanhu]')
+        print('    url = "%s"' % mcp_url)
+        print('    env_http_headers = { "X-Lanhu-Cookie" = "LANHU_COOKIE" }')
+        print("\n  opencode (~/.config/opencode/opencode.json)：")
+        print('    {"mcp": {"lanhu": {"type": "remote", "url": "%s",' % mcp_url)
+        print('      "headers": {"X-Lanhu-Cookie": "{env:LANHU_COOKIE}"}, "oauth": false}}}')
+        print("\n可选请求头：X-Lanhu-Dds-Cookie（设计稿独立账号）、X-Lanhu-Name、X-Lanhu-Role\n")
         mcp.run(transport="http", path="/mcp", host=SERVER_HOST, port=SERVER_PORT)
 
 
